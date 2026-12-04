@@ -53,8 +53,9 @@ mod darwin {
     use std::cell::RefCell;
     use std::ffi::{CStr, CString, OsStr};
     use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Component, Path};
     use std::time::{Duration, SystemTime};
 
     use super::{Entry, Kind, Listing};
@@ -82,39 +83,52 @@ mod darwin {
     static CONTAINERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn in_containers(dir: &Path) -> bool {
-        let mut parts = dir.components().map(|c| c.as_os_str());
+        let mut parts = dir.components().map(Component::as_os_str);
         parts.any(|p| p == "Library") && parts.next().is_some_and(|p| p == "Containers")
     }
 
+    enum Parsed {
+        Entry(Entry),
+        /// macOS refused to describe it.
+        Denied,
+        /// Described with an error other than a refusal.
+        Skipped,
+    }
+
+    /// # Errors
+    /// When `dir` can't be opened as a folder. One that opens but refuses to
+    /// be listed is `Ok`, with `denied` set.
     pub fn list(dir: &Path) -> io::Result<Listing> {
         let c_dir = CString::new(dir.as_os_str().as_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let one_at_a_time = in_containers(dir).then(|| CONTAINERS.lock());
-        // SAFETY: a valid NUL-terminated path; the descriptor is closed below.
-        let fd = unsafe {
+        // SAFETY: a valid NUL-terminated path.
+        let raw = unsafe {
             libc::open(
                 c_dir.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         drop(one_at_a_time);
-        if fd < 0 {
+        if raw < 0 {
             return Err(io::Error::last_os_error());
         }
-        let listing = read_all(fd);
-        // SAFETY: `fd` was opened above and is not used again.
-        unsafe { libc::close(fd) };
-        listing
+        // SAFETY: `raw` was just opened and nothing else owns it.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        read_all(&fd)
     }
 
-    fn read_all(fd: libc::c_int) -> io::Result<Listing> {
-        // SAFETY: `stat` is plain data and `fd` is open.
+    fn read_all(fd: &OwnedFd) -> io::Result<Listing> {
+        // SAFETY: `stat` is plain data, so all zeroes is a valid value.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        // SAFETY: `fd` is open and `st` is valid for writes.
+        if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let mut listing = Listing {
-            dev: st.st_dev as u64,
+            // `dev_t` is signed here, but the same id is read back unsigned
+            // for each entry: keep the bits, not the value.
+            dev: u32::from_ne_bytes(st.st_dev.to_ne_bytes()).into(),
             entries: Vec::new(),
             denied: false,
         };
@@ -139,8 +153,8 @@ mod darwin {
             // passed is the buffer's, so the kernel never writes past it.
             let count = unsafe {
                 libc::getattrlistbulk(
-                    fd,
-                    (&mut request as *mut libc::attrlist).cast(),
+                    fd.as_raw_fd(),
+                    (&raw mut request).cast(),
                     buf.as_mut_ptr().cast(),
                     buf.len(),
                     0,
@@ -159,17 +173,16 @@ mod darwin {
             }
             let mut at = 0;
             for _ in 0..count {
-                let Some(len) = buf
-                    .get(at..at + 4)
-                    .and_then(|b| b.try_into().ok())
-                    .map(|b| u32::from_ne_bytes(b) as usize)
+                let Some(len) = AttrReader::new(buf, at)
+                    .u32()
+                    .and_then(|len| usize::try_from(len).ok())
                 else {
                     break;
                 };
                 match buf.get(at..at + len).and_then(parse) {
-                    Some(Ok(entry)) => listing.entries.push(entry),
-                    Some(Err(denied)) => listing.denied |= denied,
-                    None => {}
+                    Some(Parsed::Entry(entry)) => listing.entries.push(entry),
+                    Some(Parsed::Denied) => listing.denied = true,
+                    Some(Parsed::Skipped) | None => {}
                 }
                 at += len;
             }
@@ -177,8 +190,8 @@ mod darwin {
     }
 
     /// One packed entry, its attributes in the order of their bits within
-    /// each group. `Err(true)` for an entry macOS refused to describe.
-    fn parse(record: &[u8]) -> Option<Result<Entry, bool>> {
+    /// each group. `None` for a record too short for what it claims.
+    fn parse(record: &[u8]) -> Option<Parsed> {
         let mut r = AttrReader::new(record, 4);
         let common = r.u32()?;
         let _volume = r.u32()?;
@@ -188,21 +201,22 @@ mod darwin {
 
         let name_at = r.at();
         let name = if common & libc::ATTR_CMN_NAME != 0 {
-            let offset = r.u32()? as i32 as isize;
-            let len = r.u32()? as usize;
-            let start = (name_at as isize + offset) as usize;
-            let raw = CStr::from_bytes_until_nul(record.get(start..start + len)?).ok()?;
+            let offset = isize::try_from(r.i32()?).ok()?;
+            let len = usize::try_from(r.u32()?).ok()?;
+            let start = name_at.checked_add_signed(offset)?;
+            let raw =
+                CStr::from_bytes_until_nul(record.get(start..start.checked_add(len)?)?).ok()?;
             Some(OsStr::from_bytes(raw.to_bytes()).to_os_string())
         } else {
             None
         };
         let dev = read(&mut r, common, libc::ATTR_CMN_DEVID, AttrReader::u32)?;
         let objtype = read(&mut r, common, libc::ATTR_CMN_OBJTYPE, AttrReader::u32)?;
-        let secs = read(&mut r, common, libc::ATTR_CMN_MODTIME, AttrReader::u64)?;
-        let nanos = read(&mut r, common, libc::ATTR_CMN_MODTIME, AttrReader::u64)?;
+        let secs = read(&mut r, common, libc::ATTR_CMN_MODTIME, AttrReader::i64)?;
+        let nanos = read(&mut r, common, libc::ATTR_CMN_MODTIME, AttrReader::i64)?;
         let flags = read(&mut r, common, libc::ATTR_CMN_FLAGS, AttrReader::u32)?;
         let ino = read(&mut r, common, libc::ATTR_CMN_FILEID, AttrReader::u64)?;
-        let error = read(&mut r, common, ATTR_CMN_ERROR, AttrReader::u32)?;
+        let error = read(&mut r, common, ATTR_CMN_ERROR, AttrReader::i32)?;
         let mount = read(&mut r, dir, libc::ATTR_DIR_MOUNTSTATUS, AttrReader::u32)?;
         let links = read(&mut r, file, libc::ATTR_FILE_LINKCOUNT, AttrReader::u32)?;
         let bytes = read(&mut r, file, libc::ATTR_FILE_ALLOCSIZE, AttrReader::u64)?;
@@ -216,8 +230,11 @@ mod darwin {
 
         let name = name?;
         if error != 0 {
-            let code = error as i32;
-            return Some(Err(code == libc::EACCES || code == libc::EPERM));
+            return Some(if error == libc::EACCES || error == libc::EPERM {
+                Parsed::Denied
+            } else {
+                Parsed::Skipped
+            });
         }
         let kind = match objtype {
             VREG => Kind::File,
@@ -225,7 +242,11 @@ mod darwin {
             VLNK => Kind::Symlink,
             _ => Kind::Other,
         };
-        Some(Ok(Entry {
+        let modified = Duration::new(
+            u64::try_from(secs).unwrap_or(0),
+            u32::try_from(nanos).unwrap_or(0),
+        );
+        Some(Parsed::Entry(Entry {
             name,
             kind,
             dev: dev.into(),
@@ -236,8 +257,7 @@ mod darwin {
             may_share: ext_flags & EF_MAY_SHARE_BLOCKS != 0,
             dataless: flags & SF_DATALESS != 0,
             mount_point: mount & libc::DIR_MNTSTATUS_MNTPOINT != 0,
-            modified: SystemTime::UNIX_EPOCH
-                + Duration::new((secs as i64).max(0) as u64, nanos as u32),
+            modified: SystemTime::UNIX_EPOCH + modified,
         }))
     }
 
@@ -330,6 +350,7 @@ impl Walked {
 /// On-disk size of everything under `path`, directories listed in parallel.
 /// Regular files only, never into another volume, a file with several links
 /// once, and the blocks an APFS clone family shares once.
+#[must_use]
 pub fn usage(path: &Path) -> Usage {
     let walked = match list(path) {
         Ok(listing) => walk(path, listing.dev, listing),
@@ -407,4 +428,123 @@ use crate::fsutil::private_size;
 #[cfg(not(target_os = "macos"))]
 fn private_size(_: &Path) -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn allocated(path: &Path) -> u64 {
+        fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn lists_names_kinds_and_sizes() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.bin"), vec![1u8; 100_000]).unwrap();
+        fs::create_dir(root.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink("a.bin", root.path().join("link")).unwrap();
+
+        let mut entries = list(root.path()).unwrap().entries;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let found: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.to_str().unwrap(), e.kind))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("a.bin", Kind::File),
+                ("link", Kind::Symlink),
+                ("sub", Kind::Dir)
+            ]
+        );
+        assert_eq!(entries[0].bytes, allocated(&root.path().join("a.bin")));
+        assert_eq!(
+            entries[0].ino,
+            fs::metadata(root.path().join("a.bin")).unwrap().ino()
+        );
+        assert!(entries[0].modified > SystemTime::UNIX_EPOCH);
+        assert_eq!(entries[1].bytes, 0);
+        assert_eq!(entries[2].bytes, 0);
+    }
+
+    #[test]
+    fn many_entries_span_several_batches() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "x".repeat(200);
+        for i in 0..2_000 {
+            fs::write(root.path().join(format!("{name}{i}")), b"").unwrap();
+        }
+
+        assert_eq!(list(root.path()).unwrap().entries.len(), 2_000);
+    }
+
+    #[test]
+    fn usage_matches_the_allocated_size_of_every_file() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        let files = [
+            root.path().join("top.bin"),
+            root.path().join("a/mid.bin"),
+            deep.join("low.bin"),
+        ];
+        for (i, f) in files.iter().enumerate() {
+            fs::write(f, vec![7u8; 50_000 * (i + 1)]).unwrap();
+        }
+
+        let usage = usage(root.path());
+
+        assert_eq!(usage.bytes, files.iter().map(|f| allocated(f)).sum::<u64>());
+        assert!(!usage.unreadable);
+    }
+
+    #[test]
+    fn a_file_with_several_names_counts_once() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("other")).unwrap();
+        let file = root.path().join("a.bin");
+        fs::write(&file, vec![7u8; 200_000]).unwrap();
+        fs::hard_link(&file, root.path().join("b.bin")).unwrap();
+        fs::hard_link(&file, root.path().join("other/c.bin")).unwrap();
+
+        assert_eq!(usage(root.path()).bytes, allocated(&file));
+    }
+
+    #[test]
+    fn a_clone_shares_its_blocks_with_its_source() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.bin");
+        fs::write(&file, vec![7u8; 2_000_000]).unwrap();
+        let cloned = std::process::Command::new("cp")
+            .arg("-c")
+            .arg(&file)
+            .arg(root.path().join("b.bin"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if !cloned {
+            return;
+        }
+
+        assert_eq!(usage(root.path()).bytes, allocated(&file));
+    }
+
+    #[test]
+    fn a_refused_folder_marks_the_total_as_partial() {
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("a.bin"), vec![7u8; 100_000]).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let usage = usage(root.path());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(usage.unreadable);
+        assert_eq!(usage.bytes, 0);
+    }
 }
