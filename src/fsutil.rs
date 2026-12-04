@@ -269,6 +269,14 @@ impl<'a> AttrReader<'a> {
     pub(crate) fn u64(&mut self) -> Option<u64> {
         self.take().map(u64::from_ne_bytes)
     }
+
+    pub(crate) fn i32(&mut self) -> Option<i32> {
+        self.take().map(i32::from_ne_bytes)
+    }
+
+    pub(crate) fn i64(&mut self) -> Option<i64> {
+        self.take().map(i64::from_ne_bytes)
+    }
 }
 
 /// Install prefixes of language toolchains found on `PATH` (e.g. the Node
